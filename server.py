@@ -8,6 +8,7 @@
 3. 零拷贝直传 Mac 本地文件/文件夹，实时解析百分比进度，传完后自动执行精确字节级完整性校验。
 """
 
+import html
 import json
 import os
 import pty
@@ -16,6 +17,7 @@ import select
 import shlex
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -29,6 +31,7 @@ MTP_CLI = str(BASE_DIR / "bin" / "mtp-cli")
 BUNDLED_ADB = str(BASE_DIR / "bin" / "adb")
 UI_HTML_PATH = BASE_DIR / "index.html"
 DEFAULT_PORT = int(os.environ.get("MATEPAD_PORT", "18765"))
+VPN_LOG_PATH = "/tmp/androidpad_usb_vpn.log"
 
 # 串行化所有 USB 设备操作的全局互斥锁
 DEVICE_LOCK = threading.Lock()
@@ -911,6 +914,401 @@ def pick_files_with_macos_dialog(choose_folder: bool = False):
 
 
 # ==============================================================================
+# 快传文字 / 链接（Mac 剪贴板读取、ADB 直开链接/系统分享、全平台交互便签）
+# ==============================================================================
+
+URL_EXTRACT_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
+
+
+def read_macos_clipboard():
+    """读取 Mac 当前系统剪贴板文本内容，并自动判断是否包含网址链接。"""
+    proc = subprocess.run(
+        ["pbpaste"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=3,
+    )
+    text = proc.stdout if proc.returncode == 0 else ""
+    stripped = text.strip()
+    urls = URL_EXTRACT_RE.findall(text)
+    is_single_url = bool(stripped and re.fullmatch(r"https?://\S+", stripped, re.IGNORECASE))
+    return {
+        "text": text,
+        "is_url": is_single_url,
+        "urls": urls[:20],
+    }
+
+
+def normalize_open_url(raw_url: str) -> str:
+    """规范化待在平板打开的链接，若未带协议头则自动补全 https://。"""
+    u = (raw_url or "").strip()
+    if not u:
+        raise RuntimeError("链接不能为空")
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", u):
+        u = "https://" + u
+    return u
+
+
+def adb_open_url_unlocked(serial: str, raw_url: str):
+    """通过 ADB Intent 直接在平板浏览器打开指定网址。"""
+    adb = find_adb_binary()
+    if not adb:
+        raise RuntimeError("未找到 adb 工具")
+    url = normalize_open_url(raw_url)
+    shell_cmd = f"am start -a android.intent.action.VIEW -d {shlex.quote(url)}"
+    rc, out, err = run_cmd_capture([adb, "-s", serial, "shell", shell_cmd], timeout=12)
+    if rc != 0 or "Error:" in out:
+        raise RuntimeError((err or out).strip() or "打开链接失败")
+    return url
+
+
+def adb_share_text_unlocked(serial: str, text: str):
+    """通过 ADB Intent 唤起平板系统分享/复制面板，把文字直接推送到平板。"""
+    adb = find_adb_binary()
+    if not adb:
+        raise RuntimeError("未找到 adb 工具")
+    content = (text or "").strip()
+    if not content:
+        raise RuntimeError("文字内容不能为空")
+    if len(content.encode("utf-8")) > 3000:
+        raise RuntimeError("文字过长（超过 3000 字节），请使用「生成快传便签」秒传到平板")
+    shell_cmd = (
+        "am start -a android.intent.action.SEND -t text/plain "
+        f"--es android.intent.extra.TEXT {shlex.quote(content)}"
+    )
+    rc, out, err = run_cmd_capture([adb, "-s", serial, "shell", shell_cmd], timeout=12)
+    if rc != 0 or "Error:" in out:
+        raise RuntimeError((err or out).strip() or "推送分享失败")
+
+
+def build_interactive_note_html(title: str, text: str) -> str:
+    """
+    生成适配平板浏览器的离线交互便签 HTML：
+    - 顶部提供「一键复制全文」按钮（Clipboard API + execCommand 双重兼容）
+    - 自动提取所有链接生成快捷打开/复制卡片
+    - 正文保留换行且自动将 URL 渲染为可点击超链接
+    """
+    urls = []
+    seen_urls = set()
+    for u in URL_EXTRACT_RE.findall(text):
+        if u not in seen_urls:
+            seen_urls.add(u)
+            urls.append(u)
+
+    def linkify(raw_text: str) -> str:
+        parts = []
+        last = 0
+        for m in URL_EXTRACT_RE.finditer(raw_text):
+            parts.append(html.escape(raw_text[last:m.start()]))
+            u = m.group(0)
+            eu = html.escape(u, quote=True)
+            parts.append(f'<a href="{eu}" target="_blank" rel="noopener">{eu}</a>')
+            last = m.end()
+        parts.append(html.escape(raw_text[last:]))
+        return "".join(parts)
+
+    links_html = ""
+    if urls:
+        cards = []
+        for idx, u in enumerate(urls):
+            eu = html.escape(u, quote=True)
+            cards.append(
+                f'<div class="link-row">'
+                f'<a class="link-url" href="{eu}" target="_blank" rel="noopener">{eu}</a>'
+                f'<div class="link-btns">'
+                f'<a class="btn sm primary" href="{eu}" target="_blank" rel="noopener">打开</a>'
+                f'<button class="btn sm" onclick="copyText(URLS[{idx}])">复制</button>'
+                f'</div></div>'
+            )
+        links_html = f'<section class="card"><h2>识别到的链接（{len(urls)}）</h2>{"".join(cards)}</section>'
+
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    raw_json = json.dumps(text, ensure_ascii=False).replace("</", "<\\/")
+    urls_json = json.dumps(urls, ensure_ascii=False).replace("</", "<\\/")
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{html.escape(title)}</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif; background: #f4f6f9; color: #1e293b; margin: 0; padding: 16px; line-height: 1.65; }}
+  .wrap {{ max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
+  .header {{ background: #fff; border-radius: 14px; padding: 16px 18px; box-shadow: 0 2px 8px rgba(15,23,42,.06); display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }}
+  h1 {{ font-size: 18px; margin: 0; }}
+  .meta {{ font-size: 12px; color: #64748b; margin-top: 4px; }}
+  .card {{ background: #fff; border-radius: 14px; padding: 16px 18px; box-shadow: 0 2px 8px rgba(15,23,42,.06); }}
+  h2 {{ font-size: 14px; color: #475569; margin: 0 0 10px 0; }}
+  pre {{ white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 15px; margin: 0; user-select: text; -webkit-user-select: text; }}
+  pre a {{ color: #2563eb; text-decoration: underline; }}
+  .btn {{ border: 1px solid #cbd5e1; background: #fff; color: #1e293b; border-radius: 9px; padding: 8px 14px; font-size: 14px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }}
+  .btn.primary {{ background: #2563eb; border-color: #2563eb; color: #fff; font-weight: 600; }}
+  .btn.sm {{ padding: 5px 10px; font-size: 13px; }}
+  .link-row {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid #f1f5f9; }}
+  .link-row:first-of-type {{ border-top: none; }}
+  .link-url {{ color: #2563eb; font-size: 14px; word-break: break-all; flex: 1; text-decoration: none; }}
+  .link-btns {{ display: flex; gap: 6px; flex-shrink: 0; }}
+  #tip {{ position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: rgba(15,23,42,.9); color: #fff; padding: 8px 16px; border-radius: 8px; font-size: 13px; display: none; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div>
+      <h1>{html.escape(title)}</h1>
+      <div class="meta">由 Mac 安卓pad传输助手发送 · {now_str}</div>
+    </div>
+    <button class="btn primary" onclick="copyText(RAW_TEXT)">📋 一键复制全文</button>
+  </div>
+  {links_html}
+  <section class="card">
+    <h2>完整内容</h2>
+    <pre>{linkify(text)}</pre>
+  </section>
+</div>
+<div id="tip">已复制到剪贴板</div>
+<script>
+const RAW_TEXT = {raw_json};
+const URLS = {urls_json};
+function showTip(msg) {{
+  const el = document.getElementById('tip');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(window._t);
+  window._t = setTimeout(() => el.style.display = 'none', 2000);
+}}
+async function copyText(str) {{
+  try {{
+    if (navigator.clipboard && navigator.clipboard.writeText) {{
+      await navigator.clipboard.writeText(str);
+      showTip('已复制到平板剪贴板');
+      return;
+    }}
+  }} catch (e) {{}}
+  const ta = document.createElement('textarea');
+  ta.value = str;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  try {{
+    document.execCommand('copy');
+    showTip('已复制到平板剪贴板');
+  }} catch (e) {{
+    showTip('请长按上方文字手动复制');
+  }}
+  document.body.removeChild(ta);
+}}
+</script>
+</body>
+</html>
+"""
+
+
+def execute_send_note_job(task_id: str, device_id: str, text: str, fmt: str, filename: str, target_dir: str):
+    """后台线程：将文字/链接生成离线便签文件并有线直传到平板，传完后自动清理临时文件。"""
+    tmp_dir = tempfile.mkdtemp(prefix="androidpad_note_")
+    try:
+        safe_ext = fmt if fmt in ("html", "txt", "md") else "html"
+        base_name = (filename or "").strip()
+        if not base_name:
+            base_name = f"快传便签_{time.strftime('%Y%m%d_%H%M%S')}"
+        # 清理文件名非法字符
+        base_name = re.sub(r'[\\/:*?"<>|]+', "_", base_name)
+        if not base_name.lower().endswith(f".{safe_ext}"):
+            full_name = f"{base_name}.{safe_ext}"
+        else:
+            full_name = base_name
+
+        tmp_file = Path(tmp_dir) / full_name
+        if safe_ext == "html":
+            content = build_interactive_note_html(base_name, text)
+        else:
+            content = text
+        tmp_file.write_text(content, encoding="utf-8")
+
+        execute_upload_job(task_id, device_id, [str(tmp_file)], target_dir)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ==============================================================================
+# USB 反向共享 VPN（基于 gnirehtet，将 Mac 的 VPN 流量经 USB 隧道共享给平板）
+# ==============================================================================
+
+def find_gnirehtet_binary():
+    """查找本机已安装的 gnirehtet 可执行文件。"""
+    candidates = [
+        "/opt/homebrew/bin/gnirehtet",
+        "/usr/local/bin/gnirehtet",
+        shutil.which("gnirehtet"),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def detect_vpn_dns():
+    """
+    自动探测 Mac 本机代理（Shadowrocket / Clash 等）的 Fake-IP 虚拟网段：
+    若 ifconfig 中存在 198.18.0.x 网段则优先使用 198.18.0.2，否则回退 8.8.8.8。
+    """
+    try:
+        rc, out, _ = run_cmd_capture(["ifconfig"], timeout=3)
+        if rc == 0 and "198.18.0." in out:
+            return "198.18.0.2", True
+    except Exception:
+        pass
+    return "8.8.8.8", False
+
+
+def build_vpn_env():
+    """构造带正确 ADB 路径的环境变量，确保 gnirehtet 与传输助手共用同一套 adb server。"""
+    env = os.environ.copy()
+    adb = find_adb_binary()
+    extra_paths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    if adb:
+        env["ADB"] = adb
+        extra_paths.insert(0, str(Path(adb).parent))
+    env["PATH"] = ":".join(extra_paths) + ":" + env.get("PATH", "")
+    return env, adb
+
+
+def get_vpn_status(serial: str = ""):
+    """检测当前 gnirehtet 安装状态、运行进程、推荐 DNS、ADB 隧道状态与最近日志。"""
+    gnirehtet_bin = find_gnirehtet_binary()
+    detected_dns, has_fakeip = detect_vpn_dns()
+
+    running = False
+    running_pids = []
+    active_dns = ""
+    try:
+        rc, out, _ = run_cmd_capture(["pgrep", "-fl", "gnirehtet"], timeout=3)
+        if rc == 0:
+            for line in out.splitlines():
+                line = line.strip()
+                if not line or "pgrep" in line:
+                    continue
+                if "gnirehtet" in line:
+                    parts = line.split(None, 1)
+                    if parts and parts[0].isdigit():
+                        running = True
+                        running_pids.append(int(parts[0]))
+                        m_dns = re.search(r"-d\s+([0-9a-fA-F.:,]+)", line)
+                        if m_dns:
+                            active_dns = m_dns.group(1)
+    except Exception:
+        pass
+
+    # 检测 ADB reverse 隧道是否已建立（不阻塞文件传输锁）
+    tunnel_active = False
+    adb = find_adb_binary()
+    if adb:
+        try:
+            cmd = [adb, "-s", serial, "reverse", "--list"] if serial else [adb, "reverse", "--list"]
+            rc_r, out_r, _ = run_cmd_capture(cmd, timeout=3)
+            if rc_r == 0 and "gnirehtet" in out_r:
+                tunnel_active = True
+        except Exception:
+            pass
+
+    recent_logs = ""
+    if os.path.isfile(VPN_LOG_PATH):
+        try:
+            lines = Path(VPN_LOG_PATH).read_text(encoding="utf-8", errors="replace").splitlines()
+            recent_logs = "\n".join(lines[-15:])
+        except Exception:
+            pass
+
+    return {
+        "installed": bool(gnirehtet_bin),
+        "gnirehtet_path": gnirehtet_bin or "",
+        "running": running,
+        "pids": running_pids,
+        "tunnel_active": tunnel_active,
+        "active_dns": active_dns or (detected_dns if running else ""),
+        "detected_dns": detected_dns,
+        "has_fakeip": has_fakeip,
+        "logs": recent_logs,
+    }
+
+
+def start_usb_vpn(custom_dns: str = ""):
+    """启动独立后台 gnirehtet autorun 进程（退出传输助手窗口后仍保持 VPN 联网不中断）。"""
+    gnirehtet_bin = find_gnirehtet_binary()
+    if not gnirehtet_bin:
+        raise RuntimeError("未检测到 gnirehtet，请先在终端运行 brew install gnirehtet 安装")
+
+    env, adb = build_vpn_env()
+    if not adb:
+        raise RuntimeError("未找到 adb 工具，无法启动 USB 共享 VPN")
+
+    dns = (custom_dns or "").strip()
+    if not dns:
+        dns, _ = detect_vpn_dns()
+
+    status = get_vpn_status()
+    if status["running"]:
+        # 若已在运行且 DNS 一致，直接返回；若用户切换了 DNS 则重启生效
+        if status["active_dns"] == dns:
+            return status
+        stop_usb_vpn()
+
+    # 写入启动分隔日志，后台脱离父会话常驻运行
+    log_fp = open(VPN_LOG_PATH, "a", encoding="utf-8")
+    try:
+        log_fp.write(f"\n===== [{time.strftime('%Y-%m-%d %H:%M:%S')}] 启动 USB 共享 VPN (DNS={dns}) =====\n")
+        log_fp.flush()
+        subprocess.Popen(
+            [gnirehtet_bin, "autorun", "-d", dns],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=log_fp,
+            env=env,
+            start_new_session=True,
+        )
+    finally:
+        log_fp.close()
+
+    time.sleep(1.0)
+    return get_vpn_status()
+
+
+def stop_usb_vpn():
+    """先通知平板端停止 gnirehtet VPN 客户端，再结束 Mac 端中继进程。"""
+    gnirehtet_bin = find_gnirehtet_binary()
+    env, _ = build_vpn_env()
+    if gnirehtet_bin:
+        try:
+            subprocess.run(
+                [gnirehtet_bin, "stop"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                timeout=6,
+            )
+        except Exception:
+            pass
+    try:
+        subprocess.run(
+            ["pkill", "-f", "gnirehtet"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+    except Exception:
+        pass
+    time.sleep(0.4)
+    return get_vpn_status()
+
+
+# ==============================================================================
 # HTTP API 处理器
 # ==============================================================================
 
@@ -961,6 +1359,22 @@ class TabletTransferHandler(BaseHTTPRequestHandler):
 
         if path == "/api/local/shortcuts":
             self._send_json({"ok": True, "shortcuts": get_local_shortcuts()})
+            return
+
+        if path == "/api/clipboard/read":
+            try:
+                info = read_macos_clipboard()
+                self._send_json({"ok": True, **info})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
+        if path == "/api/vpn/status":
+            serial = qs.get("serial", [""])[0]
+            try:
+                self._send_json({"ok": True, "vpn": get_vpn_status(serial)})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
             return
 
         if path == "/api/local/list":
@@ -1277,6 +1691,96 @@ class TabletTransferHandler(BaseHTTPRequestHandler):
                     "devices": all_devs,
                     "message": "USB 连接已重新扫描" if all_devs else "重置后未检测到设备，请检查数据线与平板解锁状态",
                 })
+            return
+
+        if path == "/api/device/open_url":
+            device_id = body.get("device") or ""
+            raw_url = body.get("url") or ""
+            protocol, serial, _ = parse_device_spec(device_id)
+            if protocol != "adb" or not serial:
+                self._send_json({"ok": False, "error": "直开链接仅支持 ADB 连接的平板（如小米 Pad）"}, status=400)
+                return
+            with DEVICE_LOCK:
+                try:
+                    opened = adb_open_url_unlocked(serial, raw_url)
+                    self._send_json({"ok": True, "url": opened, "message": f"已在平板打开链接：{opened}"})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
+        if path == "/api/device/share_text":
+            device_id = body.get("device") or ""
+            text = body.get("text") or ""
+            protocol, serial, _ = parse_device_spec(device_id)
+            if protocol != "adb" or not serial:
+                self._send_json({"ok": False, "error": "系统分享面板仅支持 ADB 连接的平板（如小米 Pad）"}, status=400)
+                return
+            with DEVICE_LOCK:
+                try:
+                    adb_share_text_unlocked(serial, text)
+                    self._send_json({"ok": True, "message": "已推送到平板分享面板，可在平板一键复制或保存到笔记"})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
+        if path == "/api/device/send_note":
+            if get_task_snapshot().get("active"):
+                self._send_json({"ok": False, "error": "已有传输任务正在进行中"}, status=409)
+                return
+            device_id = body.get("device") or ""
+            text = body.get("text") or ""
+            fmt = (body.get("format") or "html").lower()
+            filename = body.get("filename") or ""
+            target_dir = body.get("target_dir") or "/Download"
+            if not device_id:
+                self._send_json({"ok": False, "error": "未选择目标平板"}, status=400)
+                return
+            if not text.strip():
+                self._send_json({"ok": False, "error": "发送内容不能为空"}, status=400)
+                return
+
+            task_id = uuid.uuid4().hex[:8]
+            update_task(
+                id=task_id,
+                active=True,
+                direction="upload",
+                filename=filename or "快传便签",
+                source="Mac 文本快传",
+                target=target_dir,
+                progress=0,
+                status="running",
+                verified=False,
+                local_size=0,
+                remote_size=0,
+                message="正在生成并有线发送快传便签...",
+            )
+            threading.Thread(
+                target=execute_send_note_job,
+                args=(task_id, device_id, text, fmt, filename, target_dir),
+                daemon=True,
+            ).start()
+            self._send_json({"ok": True, "task_id": task_id})
+            return
+
+        if path == "/api/vpn/start":
+            custom_dns = body.get("dns") or ""
+            try:
+                vpn_state = start_usb_vpn(custom_dns=custom_dns)
+                self._send_json({
+                    "ok": True,
+                    "vpn": vpn_state,
+                    "message": "USB 共享 VPN 已启动（首次连接请在平板点击允许 VPN）",
+                })
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
+        if path == "/api/vpn/stop":
+            try:
+                vpn_state = stop_usb_vpn()
+                self._send_json({"ok": True, "vpn": vpn_state, "message": "已停止 USB 共享 VPN"})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
             return
 
         if path == "/api/shutdown":

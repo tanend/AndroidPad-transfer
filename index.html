@@ -351,6 +351,132 @@
     max-width: 80vw;
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* 绿色运行中按钮（用于 USB 共享 VPN 状态灯） */
+  button.vpn-on {
+    background: var(--success-soft);
+    border-color: #86efac;
+    color: var(--success);
+    font-weight: 600;
+  }
+  button.vpn-on:hover:not(:disabled) { background: #dcfce7; }
+  .btn-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #94a3b8;
+    display: inline-block;
+  }
+  button.vpn-on .btn-dot { background: var(--success); box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.2); }
+
+  /* 弹窗遮罩与面板 */
+  .modal-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.42);
+    backdrop-filter: blur(3px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 900;
+    padding: 20px;
+  }
+  .modal-mask.show { display: flex; }
+  .modal-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    width: min(640px, 94vw);
+    max-height: 88vh;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 18px 48px rgba(15, 23, 42, 0.22);
+    overflow: hidden;
+  }
+  .modal-header {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: #fafbfc;
+  }
+  .modal-title { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .modal-body {
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    overflow-y: auto;
+    user-select: text;
+  }
+  .field-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .field-label { font-size: 12px; color: var(--muted); font-weight: 500; }
+  .note-textarea {
+    width: 100%;
+    min-height: 170px;
+    max-height: 320px;
+    resize: vertical;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", ui-monospace, monospace;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--text);
+    outline: none;
+  }
+  .note-textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1); }
+  .text-input, .select-input {
+    font-family: inherit;
+    font-size: 13px;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: #fff;
+    color: var(--text);
+    outline: none;
+  }
+  .text-input:focus, .select-input:focus { border-color: var(--primary); }
+  .section-box {
+    background: #f8fafc;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .section-title { font-size: 12px; font-weight: 600; color: #475569; }
+  .hint-text { font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .vpn-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .vpn-stat {
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .vpn-stat-k { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+  .vpn-stat-v { font-size: 13px; font-weight: 600; color: var(--text); }
+  .vpn-stat-v.ok { color: var(--success); }
+  .vpn-stat-v.off { color: var(--muted); }
+  .log-box {
+    background: #0f172a;
+    color: #cbd5e1;
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    line-height: 1.5;
+    max-height: 150px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
 </style>
 </head>
 <body>
@@ -368,9 +494,11 @@
     </div>
   </div>
   <div class="top-actions">
-    <button class="primary" onclick="pickAndUpload(false)" id="btnPickFile">📄 选文件直传</button>
-    <button onclick="pickAndUpload(true)" id="btnPickFolder">📁 选文件夹直传</button>
-    <button onclick="resetUsb()" id="btnReset">🔌 重新扫描 / 重置</button>
+    <button class="primary" onclick="openQuickTextModal()" id="btnQuickText">📝 快传文字/链接</button>
+    <button onclick="openVpnModal()" id="btnVpnTop"><span class="btn-dot"></span><span id="vpnTopLabel">USB 共享 VPN</span></button>
+    <button onclick="pickAndUpload(false)" id="btnPickFile">📄 选文件</button>
+    <button onclick="pickAndUpload(true)" id="btnPickFolder">📁 选文件夹</button>
+    <button onclick="resetUsb()" id="btnReset">🔌 重扫/重置</button>
     <button class="danger" onclick="shutdownApp()">退出</button>
   </div>
 </div>
@@ -469,6 +597,102 @@
 
 <div id="toast" class="toast"></div>
 
+<!-- 弹窗 1：快传文字 / 链接到平板 -->
+<div id="quickTextModal" class="modal-mask" onclick="if(event.target===this) closeModal('quickTextModal')">
+  <div class="modal-card">
+    <div class="modal-header">
+      <div class="modal-title">📝 快传文字 / 链接到平板</div>
+      <button class="sm" onclick="closeModal('quickTextModal')">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="field-row" style="justify-content:space-between;">
+        <div class="field-row">
+          <button class="sm primary" onclick="fillFromClipboard()">📋 读取 Mac 剪贴板</button>
+          <button class="sm" onclick="clearQuickText()">清空</button>
+        </div>
+        <span id="quickTextMeta" class="hint-text">支持任意文字、网页链接、代码或文档片段</span>
+      </div>
+
+      <textarea id="quickTextInput" class="note-textarea" placeholder="直接 ⌘+V 粘贴文字或链接，或点击上方「读取 Mac 剪贴板」..." oninput="onQuickTextChanged()"></textarea>
+
+      <!-- ADB 专属直达操作（小米 Pad 等） -->
+      <div id="adbQuickBox" class="section-box">
+        <div class="section-title">⚡ ADB 极速直达（小米 Pad / 安卓调试设备专属）</div>
+        <div class="field-row">
+          <button class="primary" id="btnOpenUrlOnPad" onclick="sendOpenUrlOnPad()">🌐 在平板浏览器直接打开链接</button>
+          <button class="accent" id="btnShareTextToPad" onclick="sendShareTextToPad()">📤 推送到平板分享/复制面板</button>
+        </div>
+        <div id="adbQuickHint" class="hint-text">粘贴网址后可直接唤起平板浏览器打开；推送分享后可在平板弹窗一键复制或存入笔记。</div>
+      </div>
+
+      <!-- 全设备通用便签（小米 Pad + 华为 MatePad） -->
+      <div class="section-box">
+        <div class="section-title">📄 生成快传便签并有线传到平板（小米 Pad / 华为 MatePad 通用）</div>
+        <div class="field-row">
+          <input type="text" id="noteFilename" class="text-input" style="flex:1;min-width:180px;" placeholder="自定义文件名（留空自动按时间命名）">
+          <select id="noteFormat" class="select-input">
+            <option value="html">交互便签 (.html，可点链接+一键复制)</option>
+            <option value="txt">纯文本 (.txt)</option>
+            <option value="md">Markdown (.md)</option>
+          </select>
+        </div>
+        <div class="field-row" style="justify-content:space-between;">
+          <span class="hint-text">目标目录：<b id="noteTargetDir">/Download</b></span>
+          <button class="primary" id="btnSendNoteFile" onclick="sendNoteFileToPad()">📄 生成便签并传到平板</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 弹窗 2：USB 共享 VPN（gnirehtet） -->
+<div id="vpnModal" class="modal-mask" onclick="if(event.target===this) closeModal('vpnModal')">
+  <div class="modal-card">
+    <div class="modal-header">
+      <div class="modal-title">🌐 USB 共享 VPN（gnirehtet 反向网络共享）</div>
+      <button class="sm" onclick="closeModal('vpnModal')">关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="vpn-grid">
+        <div class="vpn-stat">
+          <div class="vpn-stat-k">中继进程状态</div>
+          <div id="vpnStatRun" class="vpn-stat-v off">检测中...</div>
+        </div>
+        <div class="vpn-stat">
+          <div class="vpn-stat-k">ADB 反向隧道</div>
+          <div id="vpnStatTunnel" class="vpn-stat-v off">检测中...</div>
+        </div>
+        <div class="vpn-stat">
+          <div class="vpn-stat-k">自动探测 DNS</div>
+          <div id="vpnStatDns" class="vpn-stat-v">198.18.0.2</div>
+        </div>
+      </div>
+
+      <div class="section-box">
+        <div class="field-row">
+          <span class="field-label">DNS 地址：</span>
+          <input type="text" id="vpnDnsInput" class="text-input" style="width:180px;" placeholder="留空自动探测">
+          <span id="vpnProxyHint" class="hint-text"></span>
+        </div>
+        <div class="field-row">
+          <button class="primary" id="btnStartVpn" onclick="startUsbVpn()">▶ 开启 USB 共享 VPN</button>
+          <button class="danger" id="btnStopVpn" onclick="stopUsbVpn()">⏹ 停止 USB 共享 VPN</button>
+          <button onclick="refreshVpnStatus(true)">刷新状态</button>
+        </div>
+        <div class="hint-text">
+          原理：通过 USB 隧道（<code>gnirehtet autorun</code>）将平板全部 TCP/UDP 流量经 Mac 虚拟网卡转发，完整支持 Google Play 与外网访问。<br>
+          提示：首次开启请在平板弹窗点击<b>【确定】</b>允许 VPN；关闭本传输助手窗口<b>不会</b>中断已开启的 VPN 共享。
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title" style="margin-bottom:6px;">最近运行日志（/tmp/androidpad_usb_vpn.log）</div>
+        <div id="vpnLogBox" class="log-box">暂无日志</div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 const state = {
   localPath: '',
@@ -553,6 +777,7 @@ function updateButtons() {
   document.getElementById('btnRenameDev').disabled = busy || !ready || state.deviceSelected.size !== 1;
   document.getElementById('btnPickFile').disabled = busy || !ready;
   document.getElementById('btnPickFolder').disabled = busy || !ready;
+  document.getElementById('btnQuickText').disabled = !ready;
 
   // 仅当 ADB 设备已连接时显示“一键安装 APK”按钮
   const btnApk = document.getElementById('btnInstallApk');
@@ -1044,19 +1269,250 @@ async function pollTask() {
   } catch (_) {}
 }
 
+/* ================= 快传文字 / 链接 ================= */
+function extractFirstUrl(text) {
+  const m = (text || '').match(/https?:\/\/[^\s<>"'\]\)]+/i);
+  return m ? m[0] : '';
+}
+
+function openModal(id) {
+  document.getElementById(id).classList.add('show');
+}
+function closeModal(id) {
+  document.getElementById(id).classList.remove('show');
+}
+
+async function openQuickTextModal() {
+  if (!state.connected || !state.activeDeviceId) {
+    showToast('请先连接平板后再使用快传');
+    return;
+  }
+  document.getElementById('noteTargetDir').textContent = state.devicePath || '/Download';
+  const isAdb = state.activeProtocol === 'adb';
+  document.getElementById('adbQuickBox').style.display = isAdb ? 'flex' : 'none';
+  openModal('quickTextModal');
+
+  // 若输入框为空，自动读取一次 Mac 剪贴板方便直接发送
+  const ta = document.getElementById('quickTextInput');
+  if (!ta.value.trim()) {
+    await fillFromClipboard(true);
+  } else {
+    onQuickTextChanged();
+  }
+  ta.focus();
+}
+
+async function fillFromClipboard(silent = false) {
+  try {
+    const res = await apiGet('/api/clipboard/read');
+    if (!res.ok) {
+      if (!silent) showToast(res.error || '读取剪贴板失败');
+      return;
+    }
+    const ta = document.getElementById('quickTextInput');
+    if (res.text && res.text.trim()) {
+      ta.value = res.text;
+      onQuickTextChanged();
+      if (!silent) showToast('已填入 Mac 剪贴板内容');
+    } else if (!silent) {
+      showToast('Mac 当前剪贴板中没有文本内容');
+    }
+  } catch (_) {
+    if (!silent) showToast('读取剪贴板失败');
+  }
+}
+
+function clearQuickText() {
+  document.getElementById('quickTextInput').value = '';
+  document.getElementById('noteFilename').value = '';
+  onQuickTextChanged();
+}
+
+function onQuickTextChanged() {
+  const text = document.getElementById('quickTextInput').value || '';
+  const urls = text.match(/https?:\/\/[^\s<>"'\]\)]+/ig) || [];
+  const meta = document.getElementById('quickTextMeta');
+  if (!text.trim()) {
+    meta.textContent = '支持任意文字、网页链接、代码或文档片段';
+  } else {
+    meta.textContent = `共 ${text.length} 字` + (urls.length > 0 ? ` · 识别到 ${urls.length} 个链接` : '');
+  }
+  const hasText = !!text.trim();
+  const btnOpen = document.getElementById('btnOpenUrlOnPad');
+  const btnShare = document.getElementById('btnShareTextToPad');
+  const btnNote = document.getElementById('btnSendNoteFile');
+  if (btnOpen) btnOpen.disabled = !hasText;
+  if (btnShare) btnShare.disabled = !hasText;
+  if (btnNote) btnNote.disabled = !hasText || state.taskActive;
+}
+
+async function sendOpenUrlOnPad() {
+  const raw = (document.getElementById('quickTextInput').value || '').trim();
+  if (!raw) return;
+  const targetUrl = extractFirstUrl(raw) || raw.split(/\s+/)[0];
+  const res = await apiPost('/api/device/open_url', {
+    device: state.activeDeviceId,
+    url: targetUrl,
+  });
+  if (!res.ok) {
+    showToast(res.error || '打开链接失败');
+    return;
+  }
+  showToast(res.message || '已在平板浏览器打开链接');
+}
+
+async function sendShareTextToPad() {
+  const text = (document.getElementById('quickTextInput').value || '').trim();
+  if (!text) return;
+  const res = await apiPost('/api/device/share_text', {
+    device: state.activeDeviceId,
+    text,
+  });
+  if (!res.ok) {
+    showToast(res.error || '推送失败');
+    return;
+  }
+  showToast(res.message || '已推送到平板分享面板');
+}
+
+async function sendNoteFileToPad() {
+  const text = (document.getElementById('quickTextInput').value || '').trim();
+  if (!text) return;
+  const format = document.getElementById('noteFormat').value || 'html';
+  const filename = (document.getElementById('noteFilename').value || '').trim();
+  const res = await apiPost('/api/device/send_note', {
+    device: state.activeDeviceId,
+    text,
+    format,
+    filename,
+    target_dir: state.devicePath || '/Download',
+  });
+  if (!res.ok) {
+    showToast(res.error || '发送便签失败');
+    return;
+  }
+  state.taskActive = true;
+  updateButtons();
+  closeModal('quickTextModal');
+  showToast('正在生成并秒传便签到平板...');
+  pollTask();
+}
+
+/* ================= USB 共享 VPN (gnirehtet) ================= */
+let vpnLastState = null;
+
+function renderVpnUI(vpn) {
+  vpnLastState = vpn;
+  const topBtn = document.getElementById('btnVpnTop');
+  const topLabel = document.getElementById('vpnTopLabel');
+  if (vpn && vpn.running) {
+    topBtn.classList.add('vpn-on');
+    topLabel.textContent = vpn.tunnel_active ? 'VPN 共享中' : 'VPN 待接入';
+  } else {
+    topBtn.classList.remove('vpn-on');
+    topLabel.textContent = 'USB 共享 VPN';
+  }
+
+  const runEl = document.getElementById('vpnStatRun');
+  const tunEl = document.getElementById('vpnStatTunnel');
+  const dnsEl = document.getElementById('vpnStatDns');
+  const hintEl = document.getElementById('vpnProxyHint');
+  const logEl = document.getElementById('vpnLogBox');
+  const dnsInput = document.getElementById('vpnDnsInput');
+
+  if (!vpn) return;
+  if (!vpn.installed) {
+    runEl.textContent = '未安装 gnirehtet';
+    runEl.className = 'vpn-stat-v off';
+    tunEl.textContent = '-';
+    tunEl.className = 'vpn-stat-v off';
+    dnsEl.textContent = vpn.detected_dns || '-';
+    hintEl.textContent = '需先执行：brew install gnirehtet';
+    document.getElementById('btnStartVpn').disabled = true;
+    document.getElementById('btnStopVpn').disabled = true;
+    return;
+  }
+
+  runEl.textContent = vpn.running ? `运行中 (PID ${vpn.pids.join(',')})` : '未启动';
+  runEl.className = 'vpn-stat-v ' + (vpn.running ? 'ok' : 'off');
+  tunEl.textContent = vpn.tunnel_active ? '已建立 (31416)' : '未建立';
+  tunEl.className = 'vpn-stat-v ' + (vpn.tunnel_active ? 'ok' : 'off');
+  dnsEl.textContent = vpn.active_dns || vpn.detected_dns || '8.8.8.8';
+
+  if (!dnsInput.value.trim()) {
+    dnsInput.value = vpn.active_dns || vpn.detected_dns || '198.18.0.2';
+  }
+  hintEl.textContent = vpn.has_fakeip
+    ? '已检测到 Shadowrocket / Clash 虚拟网卡，推荐使用 198.18.0.2'
+    : '未检测到 198.18.0.x 虚拟网卡，默认回退 8.8.8.8';
+
+  document.getElementById('btnStartVpn').disabled = false;
+  document.getElementById('btnStartVpn').textContent = vpn.running ? '🔄 用当前 DNS 重启 VPN' : '▶ 开启 USB 共享 VPN';
+  document.getElementById('btnStopVpn').disabled = !vpn.running;
+  logEl.textContent = vpn.logs || '暂无通过本助手产生的日志（若由外部脚本启动，状态栏仍会实时同步）';
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+async function refreshVpnStatus(showFeedback = false) {
+  try {
+    const serial = state.activeProtocol === 'adb' ? state.activeDeviceId.replace(/^adb:/, '') : '';
+    const res = await apiGet(`/api/vpn/status?serial=${encodeURIComponent(serial)}`);
+    if (res.ok && res.vpn) {
+      renderVpnUI(res.vpn);
+      if (showFeedback) showToast('VPN 状态已刷新');
+    }
+  } catch (_) {}
+}
+
+async function openVpnModal() {
+  openModal('vpnModal');
+  await refreshVpnStatus(false);
+}
+
+async function startUsbVpn() {
+  const dns = (document.getElementById('vpnDnsInput').value || '').trim();
+  showToast('正在启动 USB 共享 VPN...');
+  const res = await apiPost('/api/vpn/start', { dns });
+  if (!res.ok) {
+    showToast(res.error || '启动失败');
+    return;
+  }
+  renderVpnUI(res.vpn);
+  showToast(res.message || 'USB 共享 VPN 已启动');
+}
+
+async function stopUsbVpn() {
+  showToast('正在停止 USB 共享 VPN...');
+  const res = await apiPost('/api/vpn/stop', {});
+  if (!res.ok) {
+    showToast(res.error || '停止失败');
+    return;
+  }
+  renderVpnUI(res.vpn);
+  showToast(res.message || '已停止 USB 共享 VPN');
+}
+
 document.getElementById('localPathInput').addEventListener('keydown', ev => {
   if (ev.key === 'Enter') loadLocal(ev.target.value.trim());
 });
 document.getElementById('devicePathInput').addEventListener('keydown', ev => {
   if (ev.key === 'Enter') loadDeviceDir(ev.target.value.trim() || '/');
 });
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape') {
+    closeModal('quickTextModal');
+    closeModal('vpnModal');
+  }
+});
 
 setInterval(pollTask, 450);
+setInterval(() => refreshVpnStatus(false), 5000);
 
 // 初始化
 (async () => {
   await loadShortcuts();
   await scanDevicesAndLoad(true);
+  await refreshVpnStatus(false);
 })();
 </script>
 </body>
